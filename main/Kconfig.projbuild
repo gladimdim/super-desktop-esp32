@@ -1,0 +1,27 @@
+menu "SUPER DESKTOP client"
+
+config SD_WIFI_SSID
+    string "Wi-Fi SSID (2.4 GHz only)"
+    default ""
+
+config SD_WIFI_PASSWORD
+    string "Wi-Fi password"
+    default ""
+
+config SD_HOST
+    string "SUPER DESKTOP host or IP"
+    default "192.168.50.226"
+
+config SD_PORT
+    int "Bridge port"
+    default 8759
+
+config SD_PAIR_SECRET
+    string "One-time pairing secret (tools/invitation.sh)"
+    default ""
+
+config SD_POLL_SECONDS
+    int "Poll interval in seconds"
+    default 3
+
+endmenu
