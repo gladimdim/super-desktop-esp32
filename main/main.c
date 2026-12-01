@@ -20,6 +20,8 @@
 #include "lvgl.h"
 #include "audio.h"
 #include "nvs_flash.h"
+#include "sd_store.h"
+#include "sdkconfig.h"
 #include "ui.h"
 
 static const char *TAG = "sd_board";
@@ -81,10 +83,10 @@ static void power_hold(void)
     // Drive the latch from the RTC domain like the stock firmware, and hold
     // it there: a reset (for example a brownout while the speaker plays) then
     // keeps the board on instead of releasing the latch and powering off.
-    rtc_gpio_hold_dis(BOARD_PIN_POWER_HOLD);
     rtc_gpio_init(BOARD_PIN_POWER_HOLD);
     rtc_gpio_set_direction(BOARD_PIN_POWER_HOLD, RTC_GPIO_MODE_OUTPUT_ONLY);
     rtc_gpio_set_level(BOARD_PIN_POWER_HOLD, 1);
+    rtc_gpio_hold_dis(BOARD_PIN_POWER_HOLD);
     rtc_gpio_hold_en(BOARD_PIN_POWER_HOLD);
 }
 
@@ -209,6 +211,72 @@ static bool touch_init(void)
     return true;
 }
 
+#ifdef CONFIG_SD_GPIO_PROBE
+typedef struct {
+    bool has_touch;
+} gpio_probe_cfg_t;
+
+static void gpio_probe_task(void *arg)
+{
+    bool has_touch = ((gpio_probe_cfg_t *)arg)->has_touch;
+    free(arg);
+
+    // Safe candidate pins only; excludes flash/PSRAM (26-37), USB (19-20),
+    // UART0 (43-44), power latch (3), battery ADC (1), LCD, audio, and LED.
+    static const int base_pins[] = {0, 13, 17, 18, 21, 39, 40, 41};
+    int pins[9];
+    int count = 0;
+    for (size_t i = 0; i < sizeof(base_pins) / sizeof(base_pins[0]); i++) {
+        pins[count++] = base_pins[i];
+    }
+    if (!has_touch) {
+        pins[count++] = 12;
+    }
+
+    uint64_t mask = 0;
+    for (int i = 0; i < count; i++) {
+        if (pins[i] != 0) {
+            mask |= 1ULL << pins[i];
+        }
+    }
+    if (mask != 0) {
+        gpio_config_t cfg = {
+            .pin_bit_mask = mask,
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+        };
+        gpio_config(&cfg);
+    }
+
+    int last[9];
+    for (int i = 0; i < count; i++) {
+        last[i] = gpio_get_level((gpio_num_t)pins[i]);
+        ESP_LOGI(TAG, "gpio_probe initial: GPIO %d = %d", pins[i], last[i]);
+    }
+    ESP_LOGI(TAG, "gpio_probe active on %d pins", count);
+
+    while (true) {
+        for (int i = 0; i < count; i++) {
+            int level = gpio_get_level((gpio_num_t)pins[i]);
+            if (level != last[i]) {
+                last[i] = level;
+                ESP_LOGI(TAG, "gpio_probe: GPIO %d -> %d", pins[i], level);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+static void gpio_probe_start(bool has_touch)
+{
+    gpio_probe_cfg_t *cfg = malloc(sizeof(*cfg));
+    if (cfg != NULL) {
+        cfg->has_touch = has_touch;
+        xTaskCreate(gpio_probe_task, "gpio_probe", 3072, cfg, 2, NULL);
+    }
+}
+#endif
+
 void app_main(void)
 {
     power_hold();
@@ -220,6 +288,7 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    sd_store_init();
 
     lv_init();
     lv_tick_set_cb(tick_get_cb);
@@ -227,6 +296,9 @@ void app_main(void)
     bool has_touch = touch_init();
     audio_init();
     ui_start(has_touch);
+#ifdef CONFIG_SD_GPIO_PROBE
+    gpio_probe_start(has_touch);
+#endif
     backlight_on();
 
     ESP_LOGI(TAG, "SUPER DESKTOP client started");

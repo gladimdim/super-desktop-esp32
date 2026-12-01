@@ -10,7 +10,7 @@ config SD_WIFI_PASSWORD
 
 config SD_HOST
     string "SUPER DESKTOP host or IP"
-    default "192.168.50.226"
+    default ""
 
 config SD_PORT
     int "Bridge port"
@@ -23,5 +23,9 @@ config SD_PAIR_SECRET
 config SD_POLL_SECONDS
     int "Poll interval in seconds"
     default 3
+
+config SD_GPIO_PROBE
+    bool "Log unused GPIO transitions over serial (for probing unlabeled buttons)"
+    default n
 
 endmenu

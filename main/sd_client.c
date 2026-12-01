@@ -1,5 +1,4 @@
 #include "sd_client.h"
-#include "sd_cert.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,32 +12,29 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/ip4_addr.h"
 #include "mbedtls/base64.h"
-#include "nvs.h"
-#include "nvs_flash.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/x509_crt.h"
+#include "mdns.h"
+#include "sd_pair_code.h"
+#include "sd_store.h"
+#include "sd_wifi_portal.h"
 #include "sdkconfig.h"
 #include "speak_server.h"
 
 static const char *TAG = "sd_client";
 
 #define WIFI_CONNECTED_BIT BIT0
-#define SD_NVS_NAMESPACE "sd"
-#define SD_MAX_RESPONSE (2 * 1024 * 1024)
-
-static char s_token[96];
-static char s_device_id[33];
-static const char *volatile s_state = "starting";
-static sd_update_cb_t s_on_update;
-static EventGroupHandle_t s_wifi_events;
-static QueueHandle_t s_prompt_queue;
-static QueueHandle_t s_voice_queue;
-static const char *volatile s_voice_state = "";
-static sd_snapshot_t s_snapshot;
+#define SD_MAX_RESPONSE    (2 * 1024 * 1024)
+#define SD_TV_WINDOW_SECS  120
 
 typedef struct {
     char id[SD_ID_LEN];
@@ -51,14 +47,58 @@ typedef struct {
     size_t len;
 } voice_request_t;
 
+typedef enum {
+    TLS_MODE_PINNED = 0,
+    TLS_MODE_CAPTURE = 1,
+} tls_mode_t;
+
+typedef struct {
+    tls_mode_t mode;
+    char expected_fp[SD_FP_LEN];
+    char seen_fp[SD_FP_LEN];
+    bool changed;
+} tls_ctx_t;
+
+static const char *volatile s_state = "starting";
+static const char *volatile s_voice_state = "";
+static sd_update_cb_t s_on_update;
+static EventGroupHandle_t s_wifi_events;
+static QueueHandle_t s_prompt_queue;
+static QueueHandle_t s_voice_queue;
+static SemaphoreHandle_t s_ctrl_lock;
+static sd_snapshot_t s_snapshot;
+
+static tls_ctx_t s_tls_ctx;
+static mbedtls_x509_crt s_dummy_crt;
+
+static sd_discovered_list_t s_discovered;
+static volatile bool s_scanning;
+static volatile bool s_scan_req;
+static volatile bool s_force_poll;
+static volatile bool s_enter_portal_req;
+static volatile bool s_exit_portal_req;
+static volatile bool s_portal_saved;
+static volatile bool s_pair_start_req;
+static volatile bool s_pair_cancel_req;
+static volatile bool s_legacy_done;
+static bool s_mdns_started;
+static bool s_speak_started;
+
+static char s_pair_req_name[SD_PC_NAME_LEN];
+static char s_pair_req_host[SD_PC_HOST_LEN];
+static uint16_t s_pair_req_port;
+static sd_pair_status_t s_pair_status;
+
+static sd_discovered_pc_t s_manual_pc;
+static bool s_has_manual_pc;
+
 static void set_state(const char *state)
 {
     s_state = state;
 }
 
 // The bridge certificate is valid from 1975 (rcgen's fixed notBefore), while
-// the ESP32 RTC starts at 1970. mbedTLS would reject it as "not yet valid"
-// until the clock is moved into the certificate's window.
+// the ESP32 RTC starts at 1970. Ensure RTC sits inside a modern window.
 static void ensure_clock_in_cert_window(void)
 {
     struct timeval now;
@@ -77,61 +117,123 @@ const char *sd_client_state(void)
 
 bool sd_client_paired(void)
 {
-    return s_token[0] != '\0';
+    sd_pc_profile_t pc;
+    return sd_store_get_active_pc(&pc) && pc.token[0] != '\0' && pc.fingerprint[0] != '\0';
+}
+
+bool sd_client_wifi_connected(void)
+{
+    if (s_wifi_events == NULL) {
+        return false;
+    }
+    return (xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT) != 0;
+}
+
+const char *sd_client_voice_state(void)
+{
+    return s_voice_state;
+}
+
+static void utf8_trim_incomplete(char *s)
+{
+    size_t len = strlen(s);
+    if (len == 0) {
+        return;
+    }
+    size_t i = len;
+    while (i > 0 && (((unsigned char)s[i - 1]) & 0xC0u) == 0x80u) {
+        i--;
+    }
+    if (i == 0) {
+        s[0] = '\0';
+        return;
+    }
+    unsigned char lead = (unsigned char)s[i - 1];
+    size_t expected = 1;
+    if ((lead & 0x80u) == 0) {
+        expected = 1;
+    } else if ((lead & 0xE0u) == 0xC0u) {
+        expected = 2;
+    } else if ((lead & 0xF0u) == 0xE0u) {
+        expected = 3;
+    } else if ((lead & 0xF8u) == 0xF0u) {
+        expected = 4;
+    } else {
+        s[i - 1] = '\0';
+        return;
+    }
+    if ((len - (i - 1)) < expected) {
+        s[i - 1] = '\0';
+    }
 }
 
 static void copy_string(char *dst, size_t dst_size, const cJSON *item)
 {
+    if (dst_size == 0) {
+        return;
+    }
     const char *value = cJSON_IsString(item) ? item->valuestring : NULL;
     if (value == NULL) {
         dst[0] = '\0';
         return;
     }
     strlcpy(dst, value, dst_size);
+    utf8_trim_incomplete(dst);
 }
 
-static void store_token(const char *token)
+static int sd_tls_verify_cb(void *data, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
 {
-    strlcpy(s_token, token, sizeof(s_token));
-    nvs_handle_t handle;
-    if (nvs_open(SD_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
-        return;
+    (void)data;
+    if (crt == NULL || crt->raw.p == NULL || crt->raw.len == 0) {
+        *flags |= MBEDTLS_X509_BADCERT_OTHER;
+        return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
     }
-    if (token != NULL && token[0] != '\0') {
-        nvs_set_str(handle, "token", token);
-    } else {
-        nvs_erase_key(handle, "token");
+    if (depth != 0) {
+        *flags = 0;
+        return 0;
     }
-    nvs_commit(handle);
-    nvs_close(handle);
+
+    char fp[SD_FP_LEN];
+    if (!sd_sha256_hex(crt->raw.p, crt->raw.len, fp)) {
+        *flags |= MBEDTLS_X509_BADCERT_OTHER;
+        return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+    }
+
+    if (s_tls_ctx.mode == TLS_MODE_PINNED) {
+        if (s_tls_ctx.expected_fp[0] == '\0' ||
+            !sd_hex_equal_ct(fp, s_tls_ctx.expected_fp, 64)) {
+            ESP_LOGE(TAG, "TLS fingerprint mismatch (got %.12s..., expected %.12s...)",
+                     fp, s_tls_ctx.expected_fp);
+            *flags |= MBEDTLS_X509_BADCERT_OTHER;
+            return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+        }
+        *flags = 0;
+        return 0;
+    }
+
+    if (s_tls_ctx.seen_fp[0] == '\0') {
+        strlcpy(s_tls_ctx.seen_fp, fp, sizeof(s_tls_ctx.seen_fp));
+        *flags = 0;
+        return 0;
+    }
+    if (!sd_hex_equal_ct(fp, s_tls_ctx.seen_fp, 64)) {
+        ESP_LOGE(TAG, "TLS leaf certificate changed mid-pairing");
+        s_tls_ctx.changed = true;
+        *flags |= MBEDTLS_X509_BADCERT_OTHER;
+        return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+    }
+    *flags = 0;
+    return 0;
 }
 
-static void store_load(void)
+static esp_err_t sd_tls_attach(void *conf)
 {
-    s_token[0] = '\0';
-    s_device_id[0] = '\0';
-
-    nvs_handle_t handle;
-    if (nvs_open(SD_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
-        size_t size = sizeof(s_token);
-        nvs_get_str(handle, "token", s_token, &size);
-        size = sizeof(s_device_id);
-        nvs_get_str(handle, "devid", s_device_id, &size);
-        nvs_close(handle);
+    if (conf != NULL) {
+        mbedtls_ssl_config *ssl_conf = (mbedtls_ssl_config *)conf;
+        mbedtls_ssl_conf_ca_chain(ssl_conf, &s_dummy_crt, NULL);
+        mbedtls_ssl_conf_verify(ssl_conf, sd_tls_verify_cb, NULL);
     }
-
-    if (s_device_id[0] == '\0') {
-        uint8_t raw[16];
-        esp_fill_random(raw, sizeof(raw));
-        for (int i = 0; i < (int)sizeof(raw); i++) {
-            snprintf(s_device_id + i * 2, 3, "%02x", raw[i]);
-        }
-        if (nvs_open(SD_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
-            nvs_set_str(handle, "devid", s_device_id);
-            nvs_commit(handle);
-            nvs_close(handle);
-        }
-    }
+    return ESP_OK;
 }
 
 static esp_err_t http_event_handler(esp_http_client_event_t *event)
@@ -140,26 +242,28 @@ static esp_err_t http_event_handler(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
-// Performs one HTTPS request against the bridge. The self-signed certificate in
-// sd_cert.h is used as the only trust anchor; the certificate has no matching
-// CN for an IP address, so the common-name check is skipped.
-static esp_err_t http_call_timeout(const char *method, const char *path, const char *body,
-                                   char **response, int *response_len, int *status_out,
-                                   int timeout_ms)
+static esp_err_t http_call_target(const char *host, uint16_t port, const char *token,
+                                    const char *method, const char *path, const char *body,
+                                    char **response, int *response_len, int *status_out,
+                                    int timeout_ms)
 {
     *response = NULL;
     *response_len = 0;
     if (status_out != NULL) {
         *status_out = 0;
     }
+    if (host == NULL || host[0] == '\0' || port == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
 
     char url[192];
-    snprintf(url, sizeof(url), "https://%s:%d%s", CONFIG_SD_HOST, CONFIG_SD_PORT, path);
+    snprintf(url, sizeof(url), "https://%s:%u%s", host, (unsigned)port, path);
 
     esp_http_client_config_t config = {
         .url = url,
-        .cert_pem = SD_CERT_PEM,
+        .crt_bundle_attach = sd_tls_attach,
         .skip_cert_common_name_check = true,
+        .disable_auto_redirect = true,
         .event_handler = http_event_handler,
         .timeout_ms = timeout_ms,
         .buffer_size = 4096,
@@ -174,16 +278,17 @@ static esp_err_t http_call_timeout(const char *method, const char *path, const c
     bool is_post = strcmp(method, "POST") == 0;
     esp_http_client_set_method(client, is_post ? HTTP_METHOD_POST : HTTP_METHOD_GET);
     esp_http_client_set_header(client, "Content-Type", "application/json");
-    if (s_token[0] != '\0') {
+    if (token != NULL && token[0] != '\0') {
         char authorization[128];
-        snprintf(authorization, sizeof(authorization), "Bearer %s", s_token);
+        snprintf(authorization, sizeof(authorization), "Bearer %s", token);
         esp_http_client_set_header(client, "Authorization", authorization);
     }
 
     int body_len = body != NULL ? (int)strlen(body) : 0;
     esp_err_t err = esp_http_client_open(client, body_len);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "%s %s: open failed (%s)", method, path, esp_err_to_name(err));
+        ESP_LOGE(TAG, "%s %s:%u%s open failed (%s)", method, host, (unsigned)port,
+                 path, esp_err_to_name(err));
         esp_http_client_cleanup(client);
         return err;
     }
@@ -262,26 +367,51 @@ static esp_err_t http_call_timeout(const char *method, const char *path, const c
     return ESP_OK;
 }
 
-static esp_err_t http_call(const char *method, const char *path, const char *body,
-                           char **response, int *response_len, int *status_out)
+static esp_err_t http_call_active(const char *method, const char *path, const char *body,
+                                    char **response, int *response_len, int *status_out,
+                                    int timeout_ms)
 {
-    return http_call_timeout(method, path, body, response, response_len, status_out, 15000);
+    sd_pc_profile_t pc;
+    if (!sd_store_get_active_pc(&pc) || pc.fingerprint[0] == '\0') {
+        *response = NULL;
+        *response_len = 0;
+        if (status_out != NULL) *status_out = 0;
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_tls_ctx.mode = TLS_MODE_PINNED;
+    strlcpy(s_tls_ctx.expected_fp, pc.fingerprint, sizeof(s_tls_ctx.expected_fp));
+    s_tls_ctx.seen_fp[0] = '\0';
+    s_tls_ctx.changed = false;
+    return http_call_target(pc.host, pc.port, pc.token, method, path, body,
+                            response, response_len, status_out, timeout_ms);
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        if (!sd_wifi_portal_active() && sd_store_has_wifi()) {
+            esp_wifi_connect();
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "Wi-Fi disconnected, retrying");
+        wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)data;
+        unsigned reason = ev != NULL ? (unsigned)ev->reason : 0;
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
-        esp_wifi_connect();
+        if (!sd_wifi_portal_active() && sd_store_has_wifi()) {
+            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u), retrying", reason);
+            set_state("wifi");
+            esp_wifi_connect();
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
+        if (ev != NULL) {
+            ESP_LOGI(TAG, "Wi-Fi connected, IP " IPSTR, IP2STR(&ev->ip_info.ip));
+        }
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
 }
 
-static esp_err_t wifi_start(void)
+static esp_err_t wifi_init_once(void)
 {
     s_wifi_events = xEventGroupCreate();
     if (s_wifi_events == NULL) {
@@ -291,6 +421,7 @@ static esp_err_t wifi_start(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
+    esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
@@ -298,49 +429,261 @@ static esp_err_t wifi_start(void)
                                                wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                wifi_event_handler, NULL));
-
-    wifi_config_t config = {0};
-    strlcpy((char *)config.sta.ssid, CONFIG_SD_WIFI_SSID, sizeof(config.sta.ssid));
-    strlcpy((char *)config.sta.password, CONFIG_SD_WIFI_PASSWORD, sizeof(config.sta.password));
-    config.sta.threshold.authmode =
-        CONFIG_SD_WIFI_PASSWORD[0] != '\0' ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
-    ESP_ERROR_CHECK(esp_wifi_start());
     return ESP_OK;
 }
 
-static bool wait_for_wifi(void)
+static bool start_sta_with_stored_wifi(void)
 {
-    EventBits_t bits = xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT,
-                                           pdFALSE, pdTRUE, pdMS_TO_TICKS(45000));
-    return (bits & WIFI_CONNECTED_BIT) != 0;
-}
-
-static bool pair_device(void)
-{
-    if (CONFIG_SD_PAIR_SECRET[0] == '\0') {
-        ESP_LOGE(TAG, "CONFIG_SD_PAIR_SECRET is empty; run tools/invitation.sh");
+    char ssid[33];
+    char pass[65];
+    if (!sd_store_get_wifi(ssid, sizeof(ssid), pass, sizeof(pass))) {
         return false;
     }
 
+    wifi_config_t config = {0};
+    strlcpy((char *)config.sta.ssid, ssid, sizeof(config.sta.ssid));
+    strlcpy((char *)config.sta.password, pass, sizeof(config.sta.password));
+    config.sta.threshold.authmode =
+        pass[0] != '\0' ? WIFI_AUTH_WPA_WPA2_PSK : WIFI_AUTH_OPEN;
+    config.sta.pmf_cfg.capable = true;
+    config.sta.pmf_cfg.required = false;
+    memset(pass, 0, sizeof(pass));
+
+    ESP_LOGI(TAG, "starting STA for SSID '%s'", ssid);
+    xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+    esp_wifi_disconnect();
+    esp_wifi_stop();
+
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_mode(STA) failed (%s)", esp_err_to_name(err));
+        set_state("wifi err");
+        return false;
+    }
+    err = esp_wifi_set_config(WIFI_IF_STA, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_config(STA) failed (%s)", esp_err_to_name(err));
+        set_state("wifi err");
+        return false;
+    }
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_start() failed (%s)", esp_err_to_name(err));
+        set_state("wifi err");
+        return false;
+    }
+    set_state("wifi");
+    return true;
+}
+
+static void portal_on_saved(const char *manual_host, uint16_t manual_port)
+{
+    if (s_ctrl_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    if (manual_host != NULL && manual_host[0] != '\0') {
+        strlcpy(s_manual_pc.name, manual_host, sizeof(s_manual_pc.name));
+        strlcpy(s_manual_pc.host, manual_host, sizeof(s_manual_pc.host));
+        s_manual_pc.port = manual_port != 0 ? manual_port : 8759;
+        s_manual_pc.manual = true;
+        s_has_manual_pc = true;
+    }
+    xSemaphoreGive(s_ctrl_lock);
+    s_portal_saved = true;
+}
+
+static void add_discovered_entry(sd_discovered_list_t *list, const char *name,
+                                 const char *host, uint16_t port, bool manual)
+{
+    if (host == NULL || host[0] == '\0' || port == 0) {
+        return;
+    }
+    for (int i = 0; i < list->count; i++) {
+        if (strcmp(list->pcs[i].host, host) == 0 && list->pcs[i].port == port) {
+            return;
+        }
+    }
+    if (list->count >= SD_MAX_DISCOVERED) {
+        return;
+    }
+    sd_discovered_pc_t *dst = &list->pcs[list->count++];
+    strlcpy(dst->name, (name != NULL && name[0] != '\0') ? name : host, sizeof(dst->name));
+    strlcpy(dst->host, host, sizeof(dst->host));
+    dst->port = port;
+    dst->manual = manual;
+    ESP_LOGI(TAG, "mDNS host: %s (%s:%u)", dst->name, dst->host, (unsigned)dst->port);
+}
+
+static int score_ipv4_candidate(uint32_t ip4, uint32_t my_ip, uint32_t my_mask)
+{
+    uint32_t a = ip4 & 0xffu;
+    uint32_t b = (ip4 >> 8) & 0xffu;
+    if (a == 127u) {
+        return 0;
+    }
+    if (my_mask != 0 && (ip4 & my_mask) == (my_ip & my_mask)) {
+        return 3;
+    }
+    if (a == 10u || (a == 192u && b == 168u) || (a == 172u && b >= 16u && b <= 31u)) {
+        return 2;
+    }
+    return 1;
+}
+
+static void collect_mdns_results(const mdns_result_t *results, sd_discovered_list_t *list,
+                                 uint32_t my_ip, uint32_t my_mask)
+{
+    for (const mdns_result_t *r = results; r != NULL; r = r->next) {
+        char ip_str[16] = "";
+        int best_score = 0;
+        for (const mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next) {
+            if (a->addr.type != ESP_IPADDR_TYPE_V4) {
+                continue;
+            }
+            uint32_t ip4 = ip4_addr_get_u32(&a->addr.u_addr.ip4);
+            int score = score_ipv4_candidate(ip4, my_ip, my_mask);
+            if (score > best_score) {
+                best_score = score;
+                snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&a->addr.u_addr.ip4));
+            }
+        }
+        if (best_score == 0 || ip_str[0] == '\0') {
+            continue;
+        }
+        const char *name = NULL;
+        for (size_t i = 0; i < r->txt_count; i++) {
+            if (r->txt[i].key != NULL && strcmp(r->txt[i].key, "host") == 0 &&
+                r->txt[i].value != NULL && r->txt[i].value[0] != '\0') {
+                name = r->txt[i].value;
+                break;
+            }
+        }
+        if (name == NULL) {
+            name = (r->hostname != NULL && r->hostname[0] != '\0')
+                       ? r->hostname
+                       : r->instance_name;
+        }
+        uint16_t port = r->port != 0 ? r->port : 8759;
+        add_discovered_entry(list, name, ip_str, port, false);
+    }
+}
+
+static void run_mdns_scan(void)
+{
+    if (!sd_client_wifi_connected()) {
+        return;
+    }
+    s_scanning = true;
+    if (!s_mdns_started) {
+        if (mdns_init() == ESP_OK) {
+            s_mdns_started = true;
+            vTaskDelay(pdMS_TO_TICKS(300));
+        } else {
+            ESP_LOGW(TAG, "mdns_init failed");
+            s_scanning = false;
+            return;
+        }
+    }
+
+    uint32_t my_ip = 0;
+    uint32_t my_mask = 0;
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t info;
+    if (netif != NULL && esp_netif_get_ip_info(netif, &info) == ESP_OK) {
+        my_ip = info.ip.addr;
+        my_mask = info.netmask.addr;
+    }
+
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    sd_discovered_list_t next = {0};
+    mdns_result_t *results = NULL;
+    if (mdns_query_generic(NULL, "_omarchy-harness", "_tcp", MDNS_TYPE_PTR,
+                           MDNS_QUERY_UNICAST, 1500, 16, &results) == ESP_OK &&
+        results != NULL) {
+        collect_mdns_results(results, &next, my_ip, my_mask);
+        mdns_query_results_free(results);
+        results = NULL;
+    }
+    if (mdns_query_generic(NULL, "_omarchy-harness", "_tcp", MDNS_TYPE_PTR,
+                           MDNS_QUERY_MULTICAST, 1500, 16, &results) == ESP_OK &&
+        results != NULL) {
+        collect_mdns_results(results, &next, my_ip, my_mask);
+        mdns_query_results_free(results);
+        results = NULL;
+    }
+
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    if (s_has_manual_pc) {
+        add_discovered_entry(&next, s_manual_pc.name, s_manual_pc.host,
+                             s_manual_pc.port, true);
+    }
+    s_discovered = next;
+    xSemaphoreGive(s_ctrl_lock);
+
+    s_scanning = false;
+    ESP_LOGI(TAG, "mDNS scan found %d SUPER DESKTOP host(s)", next.count);
+}
+
+static void update_pair_status(sd_pair_phase_t phase, const char *name, const char *host,
+                               const char *code, const char *message, int seconds_left)
+{
+    if (s_ctrl_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    s_pair_status.phase = phase;
+    if (name != NULL) strlcpy(s_pair_status.pc_name, name, sizeof(s_pair_status.pc_name));
+    if (host != NULL) strlcpy(s_pair_status.pc_host, host, sizeof(s_pair_status.pc_host));
+    if (code != NULL) strlcpy(s_pair_status.code, code, sizeof(s_pair_status.code));
+    if (message != NULL) strlcpy(s_pair_status.message, message, sizeof(s_pair_status.message));
+    s_pair_status.seconds_left = seconds_left;
+    xSemaphoreGive(s_ctrl_lock);
+}
+
+static void yield_1tick(void)
+{
+    vTaskDelay(1);
+}
+
+static bool cancel_sleep_ms(int ms)
+{
+    for (int elapsed = 0; elapsed < ms; elapsed += 100) {
+        if (s_pair_cancel_req) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return s_pair_cancel_req;
+}
+
+static bool finalize_pair_pinned(const char *name, const char *host, uint16_t port,
+                                 const char *fingerprint, const char *secret)
+{
     cJSON *request = cJSON_CreateObject();
     cJSON_AddStringToObject(request, "deviceName", "ESP32-S3 SD");
     cJSON_AddStringToObject(request, "deviceType", "mobile");
-    cJSON_AddStringToObject(request, "deviceId", s_device_id);
-    cJSON_AddStringToObject(request, "secret", CONFIG_SD_PAIR_SECRET);
+    cJSON_AddStringToObject(request, "deviceId", sd_store_device_id());
+    cJSON_AddStringToObject(request, "secret", secret);
     char *body = cJSON_PrintUnformatted(request);
     cJSON_Delete(request);
+
+    s_tls_ctx.mode = TLS_MODE_PINNED;
+    strlcpy(s_tls_ctx.expected_fp, fingerprint, sizeof(s_tls_ctx.expected_fp));
+    s_tls_ctx.seen_fp[0] = '\0';
+    s_tls_ctx.changed = false;
 
     char *response = NULL;
     int length = 0;
     int status = 0;
-    esp_err_t err = http_call("POST", "/api/v1/pair", body, &response, &length, &status);
+    esp_err_t err = http_call_target(host, port, NULL, "POST", "/api/v1/pair", body,
+                                     &response, &length, &status, 15000);
     cJSON_free(body);
-
     if (err != ESP_OK || status != 202) {
-        ESP_LOGE(TAG, "pair request failed (status %d): %s", status,
+        ESP_LOGE(TAG, "pair finalize failed (%d, %d): %s", (int)err, status,
                  response != NULL ? response : "");
         free(response);
         return false;
@@ -348,68 +691,324 @@ static bool pair_device(void)
 
     cJSON *reply = cJSON_Parse(response);
     free(response);
-    const cJSON *request_id_item = reply != NULL ? cJSON_GetObjectItem(reply, "requestId") : NULL;
     char request_id[80] = {0};
-    copy_string(request_id, sizeof(request_id), request_id_item);
     if (reply != NULL) {
+        copy_string(request_id, sizeof(request_id), cJSON_GetObjectItem(reply, "requestId"));
         cJSON_Delete(reply);
     }
     if (request_id[0] == '\0') {
-        ESP_LOGE(TAG, "pair reply had no requestId");
         return false;
     }
 
-    set_state("pairing");
-    for (int attempt = 0; attempt < 150; attempt++) {
+    for (int attempt = 0; attempt < 90; attempt++) {
+        if (s_pair_cancel_req) {
+            return false;
+        }
         cJSON *poll = cJSON_CreateObject();
         cJSON_AddStringToObject(poll, "requestId", request_id);
         char *poll_body = cJSON_PrintUnformatted(poll);
         cJSON_Delete(poll);
 
+        s_tls_ctx.mode = TLS_MODE_PINNED;
+        strlcpy(s_tls_ctx.expected_fp, fingerprint, sizeof(s_tls_ctx.expected_fp));
+
         response = NULL;
-        err = http_call("POST", "/api/v1/pair/poll", poll_body, &response, &length, &status);
+        err = http_call_target(host, port, NULL, "POST", "/api/v1/pair/poll", poll_body,
+                               &response, &length, &status, 15000);
         cJSON_free(poll_body);
+
         if (err != ESP_OK) {
             free(response);
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            vTaskDelay(pdMS_TO_TICKS(1500));
             continue;
         }
         if (status == 404 || status == 410) {
-            ESP_LOGE(TAG, "pairing request expired (status %d)", status);
             free(response);
             return false;
         }
 
         cJSON *state = cJSON_Parse(response);
-        const cJSON *status_item = state != NULL ? cJSON_GetObjectItem(state, "status") : NULL;
-        const char *pair_status = cJSON_IsString(status_item) ? status_item->valuestring : "";
-        const cJSON *token_item = state != NULL ? cJSON_GetObjectItem(state, "token") : NULL;
-
-        if (strcmp(pair_status, "paired") == 0 && cJSON_IsString(token_item)) {
-            store_token(token_item->valuestring);
-            if (state != NULL) {
-                cJSON_Delete(state);
-            }
-            free(response);
-            ESP_LOGI(TAG, "paired");
-            return true;
-        }
-        if (strcmp(pair_status, "denied") == 0) {
-            if (state != NULL) {
-                cJSON_Delete(state);
-            }
-            free(response);
-            set_state("denied");
-            ESP_LOGE(TAG, "pairing denied on the desktop");
-            return false;
-        }
+        free(response);
         if (state != NULL) {
+            const char *pair_status = "";
+            const cJSON *st_item = cJSON_GetObjectItem(state, "status");
+            if (cJSON_IsString(st_item)) {
+                pair_status = st_item->valuestring;
+            }
+            const cJSON *tok_item = cJSON_GetObjectItem(state, "token");
+            if (strcmp(pair_status, "paired") == 0 && cJSON_IsString(tok_item)) {
+                sd_pc_profile_t pc = {0};
+                strlcpy(pc.name, (name != NULL && name[0] != '\0') ? name : host, sizeof(pc.name));
+                strlcpy(pc.host, host, sizeof(pc.host));
+                pc.port = port;
+                strlcpy(pc.fingerprint, fingerprint, sizeof(pc.fingerprint));
+                strlcpy(pc.token, tok_item->valuestring, sizeof(pc.token));
+                cJSON_Delete(state);
+                return sd_store_upsert_pc(&pc, true);
+            }
+            if (strcmp(pair_status, "denied") == 0) {
+                cJSON_Delete(state);
+                set_state("denied");
+                return false;
+            }
             cJSON_Delete(state);
         }
-        free(response);
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        vTaskDelay(pdMS_TO_TICKS(1500));
     }
     return false;
+}
+
+static void run_code_pair(void)
+{
+    char name[SD_PC_NAME_LEN];
+    char host[SD_PC_HOST_LEN];
+    uint16_t port;
+
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    strlcpy(name, s_pair_req_name, sizeof(name));
+    strlcpy(host, s_pair_req_host, sizeof(host));
+    port = s_pair_req_port != 0 ? s_pair_req_port : 8759;
+    s_pair_cancel_req = false;
+    xSemaphoreGive(s_ctrl_lock);
+
+    update_pair_status(SD_PAIR_COMPUTING, name, host, "", "Generating pairing code...",
+                       SD_TV_WINDOW_SECS);
+
+    char code12[13];
+    char formatted[15];
+    uint8_t nonce[16];
+    uint8_t key[32];
+    char commit_hex[65];
+    char nonce_hex[33];
+
+    sd_pair_code_generate(code12, formatted, nonce);
+    sd_hex_encode(nonce, sizeof(nonce), nonce_hex);
+    if (!sd_pair_code_derive(code12, nonce, key, commit_hex, yield_1tick)) {
+        update_pair_status(SD_PAIR_FAILED, name, host, formatted, "Crypto init failed", 0);
+        return;
+    }
+
+    if (s_pair_cancel_req) {
+        update_pair_status(SD_PAIR_IDLE, "", "", "", "", 0);
+        return;
+    }
+
+    char seen_fp[SD_FP_LEN] = {0};
+    char request_id[80] = {0};
+    int64_t deadline_ms = (esp_timer_get_time() / 1000) + (SD_TV_WINDOW_SECS * 1000LL);
+
+    update_pair_status(SD_PAIR_WAIT_OPEN, name, host, formatted,
+                       "Open 'Pair a TV' on PC", SD_TV_WINDOW_SECS);
+
+    while (!s_pair_cancel_req) {
+        int left = (int)((deadline_ms - (esp_timer_get_time() / 1000)) / 1000);
+        if (left <= 0) {
+            update_pair_status(SD_PAIR_FAILED, name, host, formatted, "Pairing timed out", 0);
+            memset(key, 0, sizeof(key));
+            return;
+        }
+
+        cJSON *req = cJSON_CreateObject();
+        cJSON_AddStringToObject(req, "deviceType", "mobile");
+        cJSON_AddStringToObject(req, "deviceName", "ESP32-S3 SD");
+        cJSON_AddStringToObject(req, "deviceId", sd_store_device_id());
+        cJSON_AddStringToObject(req, "nonce", nonce_hex);
+        cJSON_AddStringToObject(req, "commit", commit_hex);
+        char *body = cJSON_PrintUnformatted(req);
+        cJSON_Delete(req);
+
+        s_tls_ctx.mode = TLS_MODE_CAPTURE;
+        s_tls_ctx.expected_fp[0] = '\0';
+        s_tls_ctx.seen_fp[0] = '\0';
+        s_tls_ctx.changed = false;
+
+        char *response = NULL;
+        int length = 0;
+        int status = 0;
+        esp_err_t err = http_call_target(host, port, NULL, "POST", "/api/v1/pair/code",
+                                         body, &response, &length, &status, 8000);
+        cJSON_free(body);
+
+        if (err == ESP_OK && status >= 200 && status < 300) {
+            cJSON *reply = cJSON_Parse(response);
+            free(response);
+            if (reply != NULL) {
+                copy_string(request_id, sizeof(request_id),
+                            cJSON_GetObjectItem(reply, "requestId"));
+                cJSON_Delete(reply);
+            }
+            if (request_id[0] != '\0' && s_tls_ctx.seen_fp[0] != '\0') {
+                strlcpy(seen_fp, s_tls_ctx.seen_fp, sizeof(seen_fp));
+                break;
+            }
+            update_pair_status(SD_PAIR_FAILED, name, host, formatted, "Bad bridge reply", 0);
+            memset(key, 0, sizeof(key));
+            return;
+        }
+
+        const char *msg = "PC unreachable...";
+        bool fatal = false;
+        if (err == ESP_OK) {
+            cJSON *err_json = response != NULL ? cJSON_Parse(response) : NULL;
+            char err_code[48] = {0};
+            if (err_json != NULL) {
+                copy_string(err_code, sizeof(err_code), cJSON_GetObjectItem(err_json, "error"));
+                cJSON_Delete(err_json);
+            }
+            if (status == 403 && strcmp(err_code, "pairing_code_mode_off") == 0) {
+                msg = "Open 'Pair a TV' on PC";
+            } else if (status == 403 && strcmp(err_code, "pairing_blocked") == 0) {
+                msg = "Blocked on this PC";
+                fatal = true;
+            } else if (status == 403 && strcmp(err_code, "desktop_approval_only") == 0) {
+                msg = "Update PC SUPER DESKTOP";
+                fatal = true;
+            } else if (status == 404) {
+                msg = "PC does not support TV code";
+                fatal = true;
+            } else if (status == 429) {
+                msg = "Too many requests, waiting...";
+            }
+        }
+        free(response);
+        update_pair_status(fatal ? SD_PAIR_FAILED : SD_PAIR_WAIT_OPEN,
+                           name, host, formatted, msg, left);
+        if (fatal || cancel_sleep_ms(2000)) {
+            memset(key, 0, sizeof(key));
+            if (s_pair_cancel_req) {
+                update_pair_status(SD_PAIR_IDLE, "", "", "", "", 0);
+            }
+            return;
+        }
+    }
+
+    if (s_pair_cancel_req) {
+        memset(key, 0, sizeof(key));
+        update_pair_status(SD_PAIR_IDLE, "", "", "", "", 0);
+        return;
+    }
+
+    int left = (int)((deadline_ms - (esp_timer_get_time() / 1000)) / 1000);
+    update_pair_status(SD_PAIR_WAIT_CODE, name, host, formatted,
+                       "Type this code on PC", left > 0 ? left : 0);
+
+    while (!s_pair_cancel_req) {
+        left = (int)((deadline_ms - (esp_timer_get_time() / 1000)) / 1000);
+        if (left <= 0) {
+            update_pair_status(SD_PAIR_FAILED, name, host, formatted, "Pairing timed out", 0);
+            memset(key, 0, sizeof(key));
+            return;
+        }
+
+        cJSON *poll = cJSON_CreateObject();
+        cJSON_AddStringToObject(poll, "requestId", request_id);
+        char *poll_body = cJSON_PrintUnformatted(poll);
+        cJSON_Delete(poll);
+
+        s_tls_ctx.mode = TLS_MODE_CAPTURE;
+        s_tls_ctx.expected_fp[0] = '\0';
+        strlcpy(s_tls_ctx.seen_fp, seen_fp, sizeof(s_tls_ctx.seen_fp));
+        s_tls_ctx.changed = false;
+
+        char *response = NULL;
+        int length = 0;
+        int status = 0;
+        esp_err_t err = http_call_target(host, port, NULL, "POST", "/api/v1/pair/code/poll",
+                                         poll_body, &response, &length, &status, 8000);
+        cJSON_free(poll_body);
+
+        if (s_tls_ctx.changed) {
+            free(response);
+            memset(key, 0, sizeof(key));
+            update_pair_status(SD_PAIR_FAILED, name, host, formatted, "Certificate changed!", 0);
+            return;
+        }
+        if (err == ESP_OK && (status == 404 || status == 410)) {
+            free(response);
+            memset(key, 0, sizeof(key));
+            update_pair_status(SD_PAIR_FAILED, name, host, formatted, "Code expired", 0);
+            return;
+        }
+        if (err == ESP_OK && status >= 200 && status < 300 && response != NULL) {
+            cJSON *reply = cJSON_Parse(response);
+            free(response);
+            response = NULL;
+            if (reply != NULL) {
+                char st[24] = {0};
+                copy_string(st, sizeof(st), cJSON_GetObjectItem(reply, "status"));
+                if (strcmp(st, "ready") == 0) {
+                    const cJSON *box_item = cJSON_GetObjectItem(reply, "box");
+                    const cJSON *mac_item = cJSON_GetObjectItem(reply, "mac");
+                    const char *box_b64 = cJSON_IsString(box_item) ? box_item->valuestring : NULL;
+                    const char *mac_hex = cJSON_IsString(mac_item) ? mac_item->valuestring : NULL;
+
+                    char plain[512];
+                    bool opened = (box_b64 != NULL && mac_hex != NULL) &&
+                                  sd_pair_code_open(key, request_id, box_b64, mac_hex,
+                                                    plain, sizeof(plain));
+                    cJSON_Delete(reply);
+                    memset(key, 0, sizeof(key));
+
+                    if (!opened) {
+                        update_pair_status(SD_PAIR_FAILED, name, host, formatted,
+                                           "Invalid pairing box", 0);
+                        return;
+                    }
+
+                    cJSON *inv = cJSON_Parse(plain);
+                    memset(plain, 0, sizeof(plain));
+                    if (inv == NULL) {
+                        update_pair_status(SD_PAIR_FAILED, name, host, formatted,
+                                           "Malformed invitation", 0);
+                        return;
+                    }
+
+                    char inv_host[SD_PC_HOST_LEN] = {0};
+                    char inv_fp[SD_FP_LEN] = {0};
+                    char inv_secret[80] = {0};
+                    copy_string(inv_host, sizeof(inv_host), cJSON_GetObjectItem(inv, "host"));
+                    copy_string(inv_fp, sizeof(inv_fp), cJSON_GetObjectItem(inv, "fingerprint"));
+                    copy_string(inv_secret, sizeof(inv_secret), cJSON_GetObjectItem(inv, "secret"));
+                    const cJSON *port_item = cJSON_GetObjectItem(inv, "port");
+                    uint16_t inv_port = cJSON_IsNumber(port_item) ? (uint16_t)port_item->valueint : port;
+                    cJSON_Delete(inv);
+
+                    // Mandatory MITM check: sealed invitation must name the exact leaf cert.
+                    if (!sd_hex_equal_ct(inv_fp, seen_fp, 64) || inv_secret[0] == '\0') {
+                        update_pair_status(SD_PAIR_FAILED, name, host, formatted,
+                                           "Certificate mismatch!", 0);
+                        return;
+                    }
+
+                    const char *target_host = inv_host[0] != '\0' ? inv_host : host;
+                    update_pair_status(SD_PAIR_FINALIZING, name, target_host, formatted,
+                                       "Saving credentials...", left);
+                    if (finalize_pair_pinned(name, target_host, inv_port, inv_fp, inv_secret)) {
+                        s_force_poll = true;
+                        set_state("online");
+                        update_pair_status(SD_PAIR_DONE, name, target_host, formatted, "Paired!", 0);
+                    } else {
+                        update_pair_status(SD_PAIR_FAILED, name, target_host, formatted,
+                                           "Final approval failed", 0);
+                    }
+                    memset(inv_secret, 0, sizeof(inv_secret));
+                    return;
+                }
+                cJSON_Delete(reply);
+            }
+        }
+        free(response);
+        update_pair_status(SD_PAIR_WAIT_CODE, name, host, formatted,
+                           "Type this code on PC", left);
+        if (cancel_sleep_ms(1500)) {
+            memset(key, 0, sizeof(key));
+            update_pair_status(SD_PAIR_IDLE, "", "", "", "", 0);
+            return;
+        }
+    }
+
+    memset(key, 0, sizeof(key));
+    update_pair_status(SD_PAIR_IDLE, "", "", "", "", 0);
 }
 
 static void parse_harnesses(const char *json, sd_snapshot_t *snapshot)
@@ -449,18 +1048,33 @@ static void parse_harnesses(const char *json, sd_snapshot_t *snapshot)
 
 static void poll_once(void)
 {
+    if (!sd_client_wifi_connected()) {
+        set_state("wifi");
+        return;
+    }
+    if (!sd_client_paired()) {
+        sd_pc_profile_t pc;
+        if (sd_store_get_active_pc(&pc) && pc.token[0] == '\0') {
+            set_state("unauthorized");
+        } else {
+            set_state("unpaired");
+        }
+        return;
+    }
+
     char *response = NULL;
     int length = 0;
     int status = 0;
-    esp_err_t err = http_call("GET", "/api/v1/harnesses", NULL, &response, &length, &status);
+    esp_err_t err = http_call_active("GET", "/api/v1/harnesses", NULL,
+                                     &response, &length, &status, 15000);
     if (err != ESP_OK) {
         set_state("error");
         free(response);
         return;
     }
     if (status == 401) {
-        ESP_LOGW(TAG, "token rejected; flash a new pairing secret to re-pair");
-        store_token("");
+        ESP_LOGW(TAG, "token rejected; open Setup to re-pair");
+        sd_store_clear_active_token();
         set_state("unauthorized");
         free(response);
         return;
@@ -515,7 +1129,7 @@ static void send_keys(const char *id, const char *text)
     char *response = NULL;
     int length = 0;
     int status = 0;
-    esp_err_t err = http_call("POST", path, body, &response, &length, &status);
+    esp_err_t err = http_call_active("POST", path, body, &response, &length, &status, 15000);
     cJSON_free(body);
 
     if (err == ESP_OK && status >= 200 && status < 300) {
@@ -534,8 +1148,6 @@ static void random_hex(char *out, size_t bytes)
     }
 }
 
-// The harness gets the WAV as a file attachment plus instructions: transcribe
-// it locally, act on it, then answer out loud through this device.
 static void send_voice(const voice_request_t *voice)
 {
     s_voice_state = "sending";
@@ -573,7 +1185,6 @@ static void send_voice(const voice_request_t *voice)
     char *json = cJSON_PrintUnformatted(request);
     cJSON_Delete(request);
 
-    // Splice the base64 in place of the placeholder so the WAV is copied once.
     char *mark = json != NULL ? strstr(json, "@B64@") : NULL;
     size_t b64_len = 0;
     mbedtls_base64_encode(NULL, 0, &b64_len, voice->wav, voice->len);
@@ -605,7 +1216,7 @@ static void send_voice(const voice_request_t *voice)
     char *response = NULL;
     int length = 0;
     int status = 0;
-    esp_err_t err = http_call_timeout("POST", path, body, &response, &length, &status, 90000);
+    esp_err_t err = http_call_active("POST", path, body, &response, &length, &status, 90000);
     free(body);
     if (err == ESP_OK && status >= 200 && status < 300) {
         ESP_LOGI(TAG, "voice prompt (%u bytes) sent to %s", (unsigned)voice->len, voice->id);
@@ -618,62 +1229,139 @@ static void send_voice(const voice_request_t *voice)
     free(response);
 }
 
+static void try_legacy_pair_if_configured(void)
+{
+    if (s_legacy_done || sd_store_pc_count() > 0 ||
+        CONFIG_SD_HOST[0] == '\0' || CONFIG_SD_PAIR_SECRET[0] == '\0') {
+        s_legacy_done = true;
+        return;
+    }
+    char fp[SD_FP_LEN];
+    if (!sd_store_compile_time_fingerprint(fp)) {
+        s_legacy_done = true;
+        return;
+    }
+    s_legacy_done = true;
+    set_state("pairing");
+    if (finalize_pair_pinned(CONFIG_SD_HOST, CONFIG_SD_HOST, (uint16_t)CONFIG_SD_PORT,
+                             fp, CONFIG_SD_PAIR_SECRET)) {
+        s_force_poll = true;
+        set_state("online");
+    } else if (strcmp(sd_client_state(), "denied") != 0) {
+        set_state("pair failed");
+    }
+}
+
 static void client_task(void *arg)
 {
     (void)arg;
     ensure_clock_in_cert_window();
-    store_load();
+    sd_store_init();
 
-    if (wifi_start() != ESP_OK) {
+    if (wifi_init_once() != ESP_OK) {
         set_state("error");
-        vTaskDelete(NULL);
-        return;
-    }
-    set_state("wifi");
-    if (!wait_for_wifi()) {
-        ESP_LOGE(TAG, "Wi-Fi did not connect");
-        set_state("error");
-        vTaskDelete(NULL);
-        return;
-    }
-    ESP_LOGI(TAG, "Wi-Fi connected");
-    speak_server_start();
-
-    int failures = 0;
-    while (!sd_client_paired()) {
-        set_state("pairing");
-        if (pair_device()) {
-            break;
-        }
-        if (strcmp(sd_client_state(), "denied") == 0) {
-            vTaskDelay(pdMS_TO_TICKS(30000));
-        } else if (++failures >= 3) {
-            set_state("error");
-            ESP_LOGE(TAG, "pairing failed; flash a fresh secret from tools/invitation.sh");
-            vTaskDelete(NULL);
-            return;
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(10000));
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(60000));
         }
     }
 
-    set_state("online");
+    if (s_enter_portal_req || !sd_store_has_wifi()) {
+        s_enter_portal_req = false;
+        set_state("wifi setup");
+        sd_wifi_portal_start(portal_on_saved);
+    } else {
+        start_sta_with_stored_wifi();
+    }
+
     TickType_t last_poll = 0;
+    bool scanned_on_boot = false;
 
     while (true) {
+        if (s_enter_portal_req) {
+            s_enter_portal_req = false;
+            s_exit_portal_req = false;
+            s_portal_saved = false;
+            xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+            set_state("wifi setup");
+            sd_wifi_portal_start(portal_on_saved);
+        }
+
+        if (s_portal_saved) {
+            s_portal_saved = false;
+            vTaskDelay(pdMS_TO_TICKS(700));
+            sd_wifi_portal_stop();
+            start_sta_with_stored_wifi();
+            scanned_on_boot = false;
+        }
+
+        if (s_exit_portal_req) {
+            s_exit_portal_req = false;
+            if (sd_store_has_wifi()) {
+                sd_wifi_portal_stop();
+                start_sta_with_stored_wifi();
+            }
+        }
+
+        if (sd_wifi_portal_active()) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        if (!sd_store_has_wifi()) {
+            set_state("no wifi");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        if (sd_client_wifi_connected()) {
+            if (!s_speak_started) {
+                speak_server_start();
+                s_speak_started = true;
+            }
+            if (!scanned_on_boot) {
+                scanned_on_boot = true;
+                try_legacy_pair_if_configured();
+                if (!sd_client_paired()) {
+                    s_scan_req = true;
+                }
+            }
+        }
+
+        if (s_scan_req && sd_client_wifi_connected()) {
+            s_scan_req = false;
+            run_mdns_scan();
+        }
+
+        if (s_pair_cancel_req && s_pair_start_req) {
+            s_pair_cancel_req = false;
+            s_pair_start_req = false;
+            update_pair_status(SD_PAIR_IDLE, "", "", "", "", 0);
+        }
+
+        if (s_pair_start_req && sd_client_wifi_connected()) {
+            s_pair_start_req = false;
+            run_code_pair();
+        }
+
         prompt_request_t request;
-        if (xQueueReceive(s_prompt_queue, &request, pdMS_TO_TICKS(200)) == pdTRUE) {
-            send_keys(request.id, request.text);
+        if (xQueueReceive(s_prompt_queue, &request, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (sd_client_wifi_connected() && sd_client_paired()) {
+                send_keys(request.id, request.text);
+            }
         }
         voice_request_t voice;
         if (xQueueReceive(s_voice_queue, &voice, 0) == pdTRUE) {
-            send_voice(&voice);
+            if (sd_client_wifi_connected() && sd_client_paired()) {
+                send_voice(&voice);
+            }
             free(voice.wav);
         }
 
         TickType_t now = xTaskGetTickCount();
-        if (strcmp(sd_client_state(), "unauthorized") != 0 &&
-            now - last_poll >= pdMS_TO_TICKS(CONFIG_SD_POLL_SECONDS * 1000)) {
+        if (s_force_poll ||
+            (strcmp(sd_client_state(), "unauthorized") != 0 &&
+             now - last_poll >= pdMS_TO_TICKS(CONFIG_SD_POLL_SECONDS * 1000))) {
+            s_force_poll = false;
             last_poll = now;
             poll_once();
         }
@@ -682,6 +1370,8 @@ static void client_task(void *arg)
 
 void sd_client_start(sd_update_cb_t on_update)
 {
+    sd_store_init();
+    s_ctrl_lock = xSemaphoreCreateMutex();
     s_on_update = on_update;
     s_prompt_queue = xQueueCreate(8, sizeof(prompt_request_t));
     s_voice_queue = xQueueCreate(2, sizeof(voice_request_t));
@@ -714,7 +1404,103 @@ bool sd_client_send_voice(const char *session_id, uint8_t *wav, size_t len)
     return true;
 }
 
-const char *sd_client_voice_state(void)
+void sd_client_request_scan(void)
 {
-    return s_voice_state;
+    s_scan_req = true;
+}
+
+void sd_client_get_discovered(sd_discovered_list_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    if (s_ctrl_lock == NULL) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    *out = s_discovered;
+    xSemaphoreGive(s_ctrl_lock);
+}
+
+bool sd_client_is_scanning(void)
+{
+    return s_scanning;
+}
+
+void sd_client_start_code_pair(const char *name, const char *host, uint16_t port)
+{
+    if (host == NULL || host[0] == '\0' || s_ctrl_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    strlcpy(s_pair_req_name, (name != NULL && name[0] != '\0') ? name : host,
+            sizeof(s_pair_req_name));
+    strlcpy(s_pair_req_host, host, sizeof(s_pair_req_host));
+    s_pair_req_port = port != 0 ? port : 8759;
+    s_pair_cancel_req = false;
+    s_pair_status.phase = SD_PAIR_COMPUTING;
+    strlcpy(s_pair_status.pc_name, s_pair_req_name, sizeof(s_pair_status.pc_name));
+    strlcpy(s_pair_status.pc_host, s_pair_req_host, sizeof(s_pair_status.pc_host));
+    s_pair_status.code[0] = '\0';
+    strlcpy(s_pair_status.message, "Preparing pairing...", sizeof(s_pair_status.message));
+    s_pair_status.seconds_left = SD_TV_WINDOW_SECS;
+    xSemaphoreGive(s_ctrl_lock);
+    s_pair_start_req = true;
+}
+
+void sd_client_cancel_code_pair(void)
+{
+    s_pair_cancel_req = true;
+}
+
+void sd_client_get_pair_status(sd_pair_status_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    if (s_ctrl_lock == NULL) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    *out = s_pair_status;
+    xSemaphoreGive(s_ctrl_lock);
+}
+
+void sd_client_select_pc(int idx)
+{
+    if (!sd_store_select_pc(idx)) {
+        return;
+    }
+    memset(&s_snapshot, 0, sizeof(s_snapshot));
+    if (s_on_update != NULL) {
+        s_on_update(&s_snapshot);
+    }
+    set_state("starting");
+    s_force_poll = true;
+}
+
+void sd_client_forget_active_pc(void)
+{
+    int idx = sd_store_active_pc_index();
+    if (idx < 0) {
+        return;
+    }
+    sd_store_remove_pc(idx);
+    memset(&s_snapshot, 0, sizeof(s_snapshot));
+    if (s_on_update != NULL) {
+        s_on_update(&s_snapshot);
+    }
+    s_force_poll = true;
+}
+
+void sd_client_enter_wifi_setup(void)
+{
+    s_enter_portal_req = true;
+}
+
+void sd_client_exit_wifi_setup(void)
+{
+    s_exit_portal_req = true;
 }
