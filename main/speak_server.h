@@ -11,3 +11,6 @@ void speak_server_start(void);
 
 // Creates a fresh reply key (32 hex characters plus NUL) and remembers it.
 void speak_server_new_key(char key[33]);
+
+// Queues a non-blocking gentle notification chime on the speaker task.
+void speak_server_play_chime(void);

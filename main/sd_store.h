@@ -43,3 +43,7 @@ void sd_store_clear_active_token(void);
 // Extracts the SHA-256 hex fingerprint of the optional compile-time sd_cert.h.
 // Returns false when sd_cert.h was not generated.
 bool sd_store_compile_time_fingerprint(char out[SD_FP_LEN]);
+
+// Notification chime on FINISHED harness transition (persisted in NVS, default on).
+bool sd_store_notify_sound(void);
+bool sd_store_set_notify_sound(bool enabled);

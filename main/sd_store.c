@@ -39,6 +39,7 @@ static char s_device_id[33];
 static char s_wifi_ssid[33];
 static char s_wifi_pass[65];
 static sd_pcs_blob_t s_pcs;
+static bool s_notify_sound = true;
 
 static void save_pcs_locked(void)
 {
@@ -103,6 +104,10 @@ void sd_store_init(void)
         size = sizeof(s_wifi_pass);
         if (nvs_get_str(handle, "w_pass", s_wifi_pass, &size) != ESP_OK) {
             s_wifi_pass[0] = '\0';
+        }
+        uint8_t notify_sound = 1;
+        if (nvs_get_u8(handle, "n_snd", &notify_sound) == ESP_OK) {
+            s_notify_sound = (notify_sound != 0);
         }
 
         sd_pcs_blob_t loaded = {0};
@@ -344,4 +349,27 @@ void sd_store_clear_active_token(void)
         nvs_commit(handle);
         nvs_close(handle);
     }
+}
+
+bool sd_store_notify_sound(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool enabled = s_notify_sound;
+    xSemaphoreGive(s_lock);
+    return enabled;
+}
+
+bool sd_store_set_notify_sound(bool enabled)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_notify_sound = enabled;
+    bool ok = false;
+    nvs_handle_t handle;
+    if (nvs_open(SD_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        ok = nvs_set_u8(handle, "n_snd", enabled ? 1 : 0) == ESP_OK &&
+             nvs_commit(handle) == ESP_OK;
+        nvs_close(handle);
+    }
+    xSemaphoreGive(s_lock);
+    return ok;
 }

@@ -103,3 +103,6 @@ void sd_client_forget_active_pc(void);
 // Enters/exits the SoftAP Wi-Fi provisioning portal.
 void sd_client_enter_wifi_setup(void);
 void sd_client_exit_wifi_setup(void);
+
+// Returns true once when any harness has transitioned to FINISHED since the last call.
+bool sd_client_take_finished_notice(char *name_out, size_t cap);

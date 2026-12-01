@@ -120,19 +120,32 @@ static void player_task(void *arg)
     clip_t clip;
     while (true) {
         if (xQueueReceive(s_clips, &clip, portMAX_DELAY) == pdTRUE) {
-            if (!audio_play_wav(clip.wav, clip.len)) {
-                ESP_LOGW(TAG, "could not play %u bytes", (unsigned)clip.len);
+            if (clip.wav == NULL) {
+                audio_play_notify_chime();
+            } else {
+                if (!audio_play_wav(clip.wav, clip.len)) {
+                    ESP_LOGW(TAG, "could not play %u bytes", (unsigned)clip.len);
+                }
+                free(clip.wav);
             }
-            free(clip.wav);
         }
     }
+}
+
+void speak_server_play_chime(void)
+{
+    if (s_clips == NULL || uxQueueMessagesWaiting(s_clips) > 0) {
+        return;
+    }
+    clip_t chime = {.wav = NULL, .len = 0};
+    xQueueSend(s_clips, &chime, 0);
 }
 
 void speak_server_start(void)
 {
     s_lock = xSemaphoreCreateMutex();
     s_clips = xQueueCreate(4, sizeof(clip_t));
-    xTaskCreate(player_task, "player", 4096, NULL, 5, NULL);
+    xTaskCreate(player_task, "player", 5120, NULL, 5, NULL);
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = SPEAK_SERVER_PORT;

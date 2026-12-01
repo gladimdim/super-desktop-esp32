@@ -21,3 +21,6 @@ int audio_record_seconds(void);
 // Plays a 16 kHz mono 16-bit PCM WAV. Blocks until done.
 bool audio_play_wav(const uint8_t *wav, size_t len);
 bool audio_playing(void);
+
+// Plays a short, gentle two-tone chime for FINISHED harness notifications.
+bool audio_play_notify_chime(void);

@@ -92,6 +92,18 @@ static sd_pair_status_t s_pair_status;
 static sd_discovered_pc_t s_manual_pc;
 static bool s_has_manual_pc;
 
+typedef struct {
+    char id[SD_ID_LEN];
+    char status[SD_STATUS_LEN];
+    int64_t last_notified_ms;
+} prev_agent_t;
+
+static prev_agent_t s_prev_agents[SD_MAX_AGENTS];
+static prev_agent_t s_next_prev_agents[SD_MAX_AGENTS];
+static int s_prev_agent_count;
+static bool s_have_prev_snapshot;
+static char s_finished_notice[SD_NAME_LEN];
+
 static void set_state(const char *state)
 {
     s_state = state;
@@ -984,6 +996,8 @@ static void run_code_pair(void)
                     update_pair_status(SD_PAIR_FINALIZING, name, target_host, formatted,
                                        "Saving credentials...", left);
                     if (finalize_pair_pinned(name, target_host, inv_port, inv_fp, inv_secret)) {
+                        s_have_prev_snapshot = false;
+                        s_prev_agent_count = 0;
                         s_force_poll = true;
                         set_state("online");
                         update_pair_status(SD_PAIR_DONE, name, target_host, formatted, "Paired!", 0);
@@ -1046,6 +1060,60 @@ static void parse_harnesses(const char *json, sd_snapshot_t *snapshot)
     cJSON_Delete(root);
 }
 
+static void detect_finished_transitions(const sd_snapshot_t *snapshot)
+{
+    const char *finished_name = NULL;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    const int64_t cooldown_ms = 6000;
+
+    memset(s_next_prev_agents, 0, sizeof(s_next_prev_agents));
+    for (int i = 0; i < snapshot->count; i++) {
+        const sd_agent_t *agent = &snapshot->agents[i];
+        strlcpy(s_next_prev_agents[i].id, agent->id, sizeof(s_next_prev_agents[i].id));
+        strlcpy(s_next_prev_agents[i].status, agent->status,
+                sizeof(s_next_prev_agents[i].status));
+
+        if (!s_have_prev_snapshot) {
+            continue;
+        }
+        for (int p = 0; p < s_prev_agent_count; p++) {
+            const prev_agent_t *prev = &s_prev_agents[p];
+            if (strcmp(prev->id, agent->id) != 0) {
+                continue;
+            }
+            s_next_prev_agents[i].last_notified_ms = prev->last_notified_ms;
+            if (strcmp(prev->status, agent->status) != 0) {
+                ESP_LOGI(TAG, "agent %s status: %s -> %s", agent->name,
+                         prev->status, agent->status);
+            }
+            bool completed =
+                (strcmp(agent->status, "FINISHED") == 0 && strcmp(prev->status, "FINISHED") != 0) ||
+                (strcmp(agent->status, "IDLE") == 0 && strcmp(prev->status, "WORKING") == 0);
+            if (completed &&
+                (prev->last_notified_ms == 0 || (now_ms - prev->last_notified_ms >= cooldown_ms))) {
+                finished_name = agent->name;
+                s_next_prev_agents[i].last_notified_ms = now_ms;
+            }
+            break;
+        }
+    }
+
+    memcpy(s_prev_agents, s_next_prev_agents, sizeof(s_prev_agents));
+    s_prev_agent_count = snapshot->count;
+    s_have_prev_snapshot = true;
+
+    if (finished_name != NULL) {
+        if (s_ctrl_lock != NULL) {
+            xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+            strlcpy(s_finished_notice, finished_name, sizeof(s_finished_notice));
+            xSemaphoreGive(s_ctrl_lock);
+        }
+        if (sd_store_notify_sound()) {
+            speak_server_play_chime();
+        }
+    }
+}
+
 static void poll_once(void)
 {
     if (!sd_client_wifi_connected()) {
@@ -1089,6 +1157,7 @@ static void poll_once(void)
     sd_snapshot_t *snapshot = &s_snapshot;
     parse_harnesses(response, snapshot);
     free(response);
+    detect_finished_transitions(snapshot);
 
     set_state("online");
     if (s_on_update != NULL) {
@@ -1245,6 +1314,8 @@ static void try_legacy_pair_if_configured(void)
     set_state("pairing");
     if (finalize_pair_pinned(CONFIG_SD_HOST, CONFIG_SD_HOST, (uint16_t)CONFIG_SD_PORT,
                              fp, CONFIG_SD_PAIR_SECRET)) {
+        s_have_prev_snapshot = false;
+        s_prev_agent_count = 0;
         s_force_poll = true;
         set_state("online");
     } else if (strcmp(sd_client_state(), "denied") != 0) {
@@ -1473,6 +1544,8 @@ void sd_client_select_pc(int idx)
     if (!sd_store_select_pc(idx)) {
         return;
     }
+    s_have_prev_snapshot = false;
+    s_prev_agent_count = 0;
     memset(&s_snapshot, 0, sizeof(s_snapshot));
     if (s_on_update != NULL) {
         s_on_update(&s_snapshot);
@@ -1488,6 +1561,8 @@ void sd_client_forget_active_pc(void)
         return;
     }
     sd_store_remove_pc(idx);
+    s_have_prev_snapshot = false;
+    s_prev_agent_count = 0;
     memset(&s_snapshot, 0, sizeof(s_snapshot));
     if (s_on_update != NULL) {
         s_on_update(&s_snapshot);
@@ -1503,4 +1578,19 @@ void sd_client_enter_wifi_setup(void)
 void sd_client_exit_wifi_setup(void)
 {
     s_exit_portal_req = true;
+}
+
+bool sd_client_take_finished_notice(char *name_out, size_t cap)
+{
+    if (name_out == NULL || cap == 0 || s_ctrl_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
+    bool had = s_finished_notice[0] != '\0';
+    if (had) {
+        strlcpy(name_out, s_finished_notice, cap);
+        s_finished_notice[0] = '\0';
+    }
+    xSemaphoreGive(s_ctrl_lock);
+    return had;
 }

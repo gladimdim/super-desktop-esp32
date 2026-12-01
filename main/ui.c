@@ -18,6 +18,7 @@
 #include "sd_store.h"
 #include "sd_wifi_portal.h"
 #include "sdkconfig.h"
+#include "speak_server.h"
 
 #define COLOR_BG      0x101418
 #define COLOR_CARD    0x1B222C
@@ -30,7 +31,7 @@
 #define COLOR_PRESSED 0x2D3846
 
 #define MAX_LIST_ROWS  (SD_MAX_AGENTS + 1)
-#define MAX_SETUP_ROWS (SD_MAX_PCS + SD_MAX_DISCOVERED + 4)
+#define MAX_SETUP_ROWS (SD_MAX_PCS + SD_MAX_DISCOVERED + 5)
 
 #define BUTTON_DEBOUNCE_MS 30
 #define BUTTON_DOUBLE_MS   320
@@ -58,6 +59,7 @@ typedef enum {
     SETUP_SAVED_PC = 0,
     SETUP_DISCOVERED_PC,
     SETUP_RESCAN,
+    SETUP_NOTIFY_SOUND,
     SETUP_WIFI,
     SETUP_FORGET,
     SETUP_BACK,
@@ -594,6 +596,15 @@ static void activate_setup_item(int idx)
         sd_client_request_scan();
         rebuild_setup_list();
         break;
+    case SETUP_NOTIFY_SOUND: {
+        bool next = !sd_store_notify_sound();
+        sd_store_set_notify_sound(next);
+        if (next) {
+            speak_server_play_chime();
+        }
+        rebuild_setup_list();
+        break;
+    }
     case SETUP_WIFI:
         open_wifi_setup();
         break;
@@ -688,6 +699,16 @@ static void rebuild_setup_list(void)
         strlcpy(it->title, "Rescan LAN", sizeof(it->title));
         strlcpy(it->subtitle, "Find SUPER DESKTOP PCs", sizeof(it->subtitle));
         it->accent = COLOR_MUTED;
+    }
+    if (s_setup_count < MAX_SETUP_ROWS) {
+        bool snd = sd_store_notify_sound();
+        setup_item_t *it = &s_setup_items[s_setup_count++];
+        it->action = SETUP_NOTIFY_SOUND;
+        it->index = 0;
+        strlcpy(it->title, "Finished Sound", sizeof(it->title));
+        strlcpy(it->subtitle, snd ? "ON · chime on FINISHED" : "OFF · muted",
+                sizeof(it->subtitle));
+        it->accent = snd ? COLOR_GREEN : COLOR_MUTED;
     }
     if (s_setup_count < MAX_SETUP_ROWS) {
         setup_item_t *it = &s_setup_items[s_setup_count++];
@@ -1132,6 +1153,14 @@ static void voice_status_poll(void)
         } else {
             hide_at = now + 500;
         }
+    }
+    char finished[SD_NAME_LEN];
+    if (sd_client_take_finished_notice(finished, sizeof(finished)) &&
+        !playing && strcmp(state, "sending") != 0) {
+        char msg[SD_NAME_LEN + 16];
+        snprintf(msg, sizeof(msg), "%s · finished", finished);
+        voice_bar(msg, COLOR_BLUE);
+        hide_at = now + 3500;
     }
     if (hide_at != 0 && now >= hide_at) {
         hide_at = 0;

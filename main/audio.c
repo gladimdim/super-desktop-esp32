@@ -1,5 +1,6 @@
 #include "audio.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +27,7 @@ static volatile size_t s_count;
 static volatile bool s_recording;
 static volatile bool s_playing;
 static SemaphoreHandle_t s_done;
+static SemaphoreHandle_t s_play_lock;
 
 static void record_task(void *arg)
 {
@@ -79,7 +81,8 @@ bool audio_init(void)
 {
     s_samples = heap_caps_malloc(RECORD_CAPACITY * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     s_done = xSemaphoreCreateBinary();
-    if (s_samples == NULL || s_done == NULL) {
+    s_play_lock = xSemaphoreCreateMutex();
+    if (s_samples == NULL || s_done == NULL || s_play_lock == NULL) {
         ESP_LOGE(TAG, "no memory for the record buffer");
         return false;
     }
@@ -286,6 +289,10 @@ bool audio_play_wav(const uint8_t *wav, size_t len)
         return false;
     }
 
+    if (s_play_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_play_lock, portMAX_DELAY);
     s_recording = false;
     s_playing = true;
     gpio_set_level(BOARD_AUDIO_PIN_PA, 1);
@@ -298,10 +305,81 @@ bool audio_play_wav(const uint8_t *wav, size_t len)
     esp_codec_dev_write(s_dev, silence, sizeof(silence));
     gpio_set_level(BOARD_AUDIO_PIN_PA, 0);
     s_playing = false;
+    xSemaphoreGive(s_play_lock);
     return true;
 }
 
 bool audio_playing(void)
 {
     return s_playing;
+}
+
+bool audio_play_notify_chime(void)
+{
+    if (s_dev == NULL || s_play_lock == NULL || s_recording || s_playing) {
+        return false;
+    }
+    if (xSemaphoreTake(s_play_lock, 0) != pdTRUE) {
+        return false;
+    }
+    if (s_recording || s_playing) {
+        xSemaphoreGive(s_play_lock);
+        return false;
+    }
+
+    ESP_LOGI(TAG, "playing notify chime");
+    int16_t buf[256];
+    memset(buf, 0, sizeof(buf));
+
+    gpio_set_level(BOARD_AUDIO_PIN_PA, 1);
+    // 16 ms lead-in silence so NS4150 wakes up click-free.
+    esp_codec_dev_write(s_dev, buf, sizeof(buf));
+
+    const int total_samples = 5120;  // 320 ms at 16 kHz
+    for (int offset = 0; offset < total_samples; offset += 256) {
+        for (int i = 0; i < 256; i++) {
+            float t = (float)(offset + i) / (float)AUDIO_SAMPLE_RATE;
+            float sample = 0.0f;
+
+            // Note 1: G5 (783.99 Hz), soft 8 ms attack, gentle decay.
+            if (t < 0.160f) {
+                float env = (t < 0.008f) ? sinf(1.570796327f * t / 0.008f) : 1.0f;
+                env *= expf(-t / 0.060f);
+                sample += env * (sinf(6.283185307f * 783.99f * t) +
+                                 0.14f * sinf(6.283185307f * 1567.98f * t));
+            }
+
+            // Note 2: C6 (1046.50 Hz) overlapping from 95 ms for a warm chime.
+            if (t >= 0.095f) {
+                float t2 = t - 0.095f;
+                float env = (t2 < 0.008f) ? sinf(1.570796327f * t2 / 0.008f) : 1.0f;
+                env *= expf(-t2 / 0.085f);
+                sample += env * (sinf(6.283185307f * 1046.50f * t2) +
+                                 0.12f * sinf(6.283185307f * 2093.00f * t2));
+            }
+
+            if (t > 0.305f) {
+                float tail = (0.320f - t) / 0.015f;
+                if (tail < 0.0f) {
+                    tail = 0.0f;
+                }
+                sample *= tail;
+            }
+
+            int32_t pcm = (int32_t)(sample * 10500.0f);
+            if (pcm > 30000) pcm = 30000;
+            if (pcm < -30000) pcm = -30000;
+            buf[i] = (int16_t)pcm;
+        }
+        esp_codec_dev_write(s_dev, buf, sizeof(buf));
+    }
+
+    // 32 ms tail silence to let DMA drain before muting PA.
+    memset(buf, 0, sizeof(buf));
+    esp_codec_dev_write(s_dev, buf, sizeof(buf));
+    esp_codec_dev_write(s_dev, buf, sizeof(buf));
+
+    gpio_set_level(BOARD_AUDIO_PIN_PA, 0);
+    xSemaphoreGive(s_play_lock);
+    return true;
 }
